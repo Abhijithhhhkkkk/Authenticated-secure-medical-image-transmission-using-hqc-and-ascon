@@ -10,6 +10,8 @@ import struct
 import threading
 import time
 from pathlib import Path
+import os
+import psutil
 
 from dotenv import load_dotenv
 from watchdog.events import FileSystemEventHandler
@@ -385,7 +387,36 @@ def recv_frame(sock: socket.socket):
     if length <= 0 or length > MAX_PACKET_SIZE:
         raise ValueError("Invalid packet length")
     return recv_exact(sock, length)
+def calculate_packet_size(payload: bytes) -> dict:
+    """
+    Calculate application-level packet size.
 
+    Includes:
+    1. Packet payload
+    2. 8-byte framing header
+    """
+
+    payload_size = len(payload)
+    header_size = 8
+    total_size = header_size + payload_size
+
+    return {
+        "payload_bytes": payload_size,
+        "header_bytes": header_size,
+        "total_bytes": total_size
+    }
+
+
+def print_packet_size(direction, packet_name, payload):
+    size = calculate_packet_size(payload)
+
+    print(f"\n--- PACKET SIZE: {packet_name} ---")
+    print(f"Direction       : {direction}")
+    print(f"Payload size    : {size['payload_bytes']} bytes")
+    print(f"Frame header    : {size['header_bytes']} bytes")
+    print(f"Total packet    : {size['total_bytes']} bytes")
+
+    return size["total_bytes"]
 
 def pack_text(value: str) -> bytes:
     encoded = value.encode("utf-8")
@@ -458,6 +489,11 @@ def send_image_to_peer(image_path: Path, peer_id: str, patient_name: str):
 
         hello = b"H" + pack_text(DEVICE_ID) + pack_text(peer_id)
         send_frame(sock, hello)
+        hello_size = print_packet_size(
+            "Sender -> Receiver",
+            "Handshake (H)",
+            hello
+        )
 
         challenge_packet = recv_frame(sock)
         if (not challenge_packet or challenge_packet[:1] != b"C"
@@ -476,7 +512,15 @@ def send_image_to_peer(image_path: Path, peer_id: str, patient_name: str):
         kem_ct, kem_ss = hqc_encaps(peer_pk)
         kem_elapsed = time.perf_counter() - kem_start
         ct_tag = calculate_hmac(auth_key, b"client-kem-v1" + challenge + peer_pk + kem_ct)
-        send_frame(sock, b"K" + kem_ct + ct_tag)
+        kem_packet = b"K" + kem_ct + ct_tag
+
+        send_frame(sock, kem_packet)
+
+        kem_packet_size = print_packet_size(
+            "Sender -> Receiver",
+            "HQC KEM (K)",
+            kem_packet
+        )
 
         ascon_key, hmac_key = derive_session_keys(
             shared_secret, kem_ss, challenge, peer_pk, kem_ct, DEVICE_ID, peer_id)
@@ -501,6 +545,12 @@ def send_image_to_peer(image_path: Path, peer_id: str, patient_name: str):
         image_packet = b"I" + nonce + struct.pack("!Q", len(ciphertext)) + ciphertext + packet_mac
         latency_start = time.perf_counter()
         send_frame(sock, image_packet)
+
+        image_packet_size = print_packet_size(
+            "Sender -> Receiver",
+            "Encrypted Image (I)",
+            image_packet
+        )
         ack = recv_frame(sock)  # receiver confirms the image was verified, decrypted and saved
         latency_elapsed = time.perf_counter() - latency_start  # image delivery latency
         if ack != b"A":
@@ -541,6 +591,13 @@ def handle_incoming_connection(sock: socket.socket, address):
     start_overall = time.perf_counter()  # overall delay starts when the connection is handled
     try:
         hello = recv_frame(sock)
+
+        if hello:
+            print_packet_size(
+                "Received: Sender -> Receiver",
+                "Handshake (H)",
+                hello
+            )
         if not hello or not hello.startswith(b"H"):
             raise ValueError("Expected handshake")
         sender_id, offset = unpack_text(hello, 1)
@@ -560,9 +617,24 @@ def handle_incoming_connection(sock: socket.socket, address):
         try:
             auth_key = derive_auth_key(shared_secret, challenge, sender_id, receiver_id)
             pk_tag = calculate_hmac(auth_key, b"server-hello-v1" + challenge + hqc_pk)
-            send_frame(sock, b"C" + challenge + hqc_pk + pk_tag)
+            challenge_packet = b"C" + challenge + hqc_pk + pk_tag
+
+            send_frame(sock, challenge_packet)
+
+            print_packet_size(
+                "Receiver -> Sender",
+                "Challenge + HQC Public Key (C)",
+                challenge_packet
+            )
 
             kem_packet = recv_frame(sock)
+
+            if kem_packet:
+                print_packet_size(
+                    "Received: Sender -> Receiver",
+                    "HQC KEM (K)",
+                    kem_packet
+                )
             if (not kem_packet or kem_packet[:1] != b"K"
                     or len(kem_packet) != 1 + HQC_CT_SIZE + HMAC_SIZE):
                 raise ValueError("Invalid KEM packet")
@@ -581,9 +653,24 @@ def handle_incoming_connection(sock: socket.socket, address):
         ascon_key, hmac_key = derive_session_keys(
             shared_secret, kem_ss, challenge, hqc_pk, kem_ct, sender_id, receiver_id)
         server_proof = make_proof(b"server-proof-v1", hmac_key, challenge, sender_id, receiver_id)
-        send_frame(sock, b"R" + server_proof)
+        proof_packet = b"R" + server_proof
+
+        send_frame(sock, proof_packet)
+
+        print_packet_size(
+            "Receiver -> Sender",
+            "Server Proof (R)",
+            proof_packet
+        )
 
         image_packet = recv_frame(sock)
+
+        if image_packet:
+            print_packet_size(
+                "Received: Sender -> Receiver",
+                "Encrypted Image (I)",
+                image_packet
+            )
         if not image_packet or len(image_packet) < 1 + ASCON_NONCE_SIZE + 8 + ASCON_TAG_SIZE + HMAC_SIZE or image_packet[:1] != b"I":
             raise ValueError("Invalid image packet")
         offset = 1
@@ -616,7 +703,15 @@ def handle_incoming_connection(sock: socket.socket, address):
         temp_path = output_path.with_name(output_path.name + ".part")
         temp_path.write_bytes(image_data)
         temp_path.replace(output_path)
-        send_frame(sock, b"A")  # delivery acknowledgement for the sender's latency measurement
+        ack_packet = b"A"
+
+        send_frame(sock, ack_packet)
+
+        print_packet_size(
+            "Receiver -> Sender",
+            "Acknowledgement (A)",
+            ack_packet
+        ) # delivery acknowledgement for the sender's latency measurement
 
         energy.stop()
         overall_elapsed = time.perf_counter() - start_overall  # overall receive delay
@@ -735,7 +830,13 @@ def upload_worker(upload_queue):
         finally:
             upload_queue.task_done()
 
+import resource
+def show_total_memory(label=""):
+    current_mb = psutil.Process().memory_info().rss / (1024 * 1024)
+    peak_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024  # KB on Linux
 
+    suffix = f" ({label})" if label else ""
+    print(f"\nTotal memory usage{suffix}: current {current_mb:.2f} MB, peak {peak_mb:.2f} MB")
 def main():
     if not DEVICE_ID:
         raise ValueError("Set DEVICE_ID in .env")
@@ -746,6 +847,7 @@ def main():
     print(f"Watch folder: {IMAGE_FOLDER}")
     print(f"Receive folder: {OUTPUT_FOLDER}")
     print(f"Energy meter (RAPL): {'available' if EnergyMeter().ok else 'not available - energy columns will show N/A'}")
+
     if not PEERS:
         print("WARNING: no peers configured; incoming connections will be rejected")
 
@@ -761,7 +863,6 @@ def main():
     finally:
         observer.stop()
         observer.join()
-
-
+        show_total_memory("total for this run")
 if __name__ == "__main__":
     main()
